@@ -2,7 +2,7 @@
 // ==UserScript==
 // @name             WME Color Speeds
 // @name:fr          WME Color Speeds
-// @version          2026.06.19.001
+// @version          2026.12.17.001
 // @description      Adds colors to road segments to show their speed
 // @description:fr   Colorisation des segments selon leurs vitesses.
 // @include          https://www.waze.com/editor*
@@ -84,8 +84,8 @@ function colorSpeeds() {
     const scriptName = GM_info.script.name;
     const currentVersion = GM_info.script.version;
     const storageKey = "WMEColorSpeeds"
-    const changelogFrench = "UPDATED: Fix wrong side of road.<br><br>TODO: ";
-    const changelogEnglish = "UPDATED: Fix wrong side of road.<br><br>TODO: ";
+    const changelogFrench = "MISE À JOUR : Correction d'une fuite de mémoire : la couche Color Speeds n'accumule plus les éléments supprimés dans WME (identifiants d'éléments stables, éléments supprimés par identifiant avant de redessiner).<br>NOUVEAU : La couche Color Speeds est masquée tant que la couche Routes de WME est masquée, puis réaffichée ensuite si elle était activée auparavant.<br><br>TODO: ";
+    const changelogEnglish = "UPDATED: Fix memory leak: the Color Speeds layer no longer piles up removed features in WME (stable feature ids, features removed by id before redrawing).<br>NEW: The Color Speeds layer is hidden while the WME Roads layer is hidden, and shown again afterwards if it was on before.<br><br>TODO: ";
     const greasyForkUrl = GM_info.script.namespace;
     const downloadUrl = "https://greasyfork.org/scripts/14044-wme-color-speeds/code/wme-color-speeds.user.js";
     const forumUrl = "https://www.waze.com/discuss/t/script-wme-color-speeds-v1-2-6/179401";
@@ -1259,6 +1259,46 @@ const dashStyles = [
         }
     }
 
+    // Coupling with the WME "Roads" layer (Road > Roads; it is also hidden when
+    // the whole Road group is switched off): while it is hidden, Color Speeds is
+    // hidden too, and it comes back afterwards if it was on before.
+    // WMECSpeeds.visibility always holds the user's own choice and is not
+    // changed by this coupling.
+    let pendingAutoCheck: boolean | null = null;
+
+    function roadsLayerVisible() {
+        try {
+            return sdk.LayerSwitcher.getWMELayerVisibility({ layerName: "roads" });
+        } catch (err) {
+            log("err getWMELayerVisibility: ", err);
+            return true;
+        }
+    }
+
+    /** Set the Color Speeds checkbox without treating it as a user choice. */
+    function setCSCheckbox(checked: boolean) {
+        if (sdk.LayerSwitcher.isLayerCheckboxChecked({ name: CSLayer.name }) === checked) return;
+        pendingAutoCheck = checked;
+        sdk.LayerSwitcher.setLayerCheckboxChecked({ name: CSLayer.name, isChecked: checked });
+        // In case setting the checkbox does not fire "wme-layer-checkbox-toggled"
+        setTimeout(() => {
+            pendingAutoCheck = null;
+        }, 500);
+    }
+
+    /** Show or hide the Color Speeds layer; redraw when it becomes visible. */
+    function setCSLayerShown(shown: boolean, redraw = true) {
+        const wasShown = sdk.Map.isLayerVisible({ layerName: CSLayer.name });
+        sdk.Map.setLayerVisibility({ layerName: CSLayer.name, visibility: shown });
+        if (shown && !wasShown && redraw) SCColor();
+    }
+
+    function applyRoadsLayerVisibility(redraw = true) {
+        const shown = (WMECSpeeds.visibility ?? false) && roadsLayerVisible();
+        setCSCheckbox(shown);
+        setCSLayerShown(shown, redraw);
+    }
+
     function createToggler() {
         // Layers switcher
         sdk.LayerSwitcher.addLayerCheckbox({
@@ -1268,9 +1308,27 @@ const dashStyles = [
         sdk.Events.on({
             eventName: "wme-layer-checkbox-toggled",
             eventHandler: (payload) => {
+                if (payload.name !== CSLayer.name) return;
+                if (pendingAutoCheck === payload.checked) {
+                    // Our own change from applyRoadsLayerVisibility, not a user choice
+                    pendingAutoCheck = null;
+                    return;
+                }
                 WMECSpeeds.visibility = payload.checked;
-                sdk.Map.setLayerVisibility({ layerName: payload.name, visibility: payload.checked });
+                setCSLayerShown(payload.checked);
                 saveOption();
+            },
+        });
+
+        try {
+            sdk.Events.trackLayerEvents({ layerName: "roads" });
+        } catch (err) {
+            log("err trackLayerEvents roads: ", err);
+        }
+        sdk.Events.on({
+            eventName: "wme-layer-visibility-changed",
+            eventHandler: (payload: { layerName: string }) => {
+                if (payload.layerName === "roads") applyRoadsLayerVisibility();
             },
         });
     }
@@ -1411,10 +1469,7 @@ const dashStyles = [
         sdk.Map.setLayerZIndex({layerName: CSLayer.name, zIndex: 2104});
 
         createToggler();
-        sdk.Map.setLayerVisibility({
-            layerName: CSLayer.name,
-            visibility: WMECSpeeds.visibility ?? false,
-        });
+        applyRoadsLayerVisibility(false);
 
         // reload after changing WME units
 
@@ -2591,8 +2646,29 @@ const dashStyles = [
         createCSS();
     }
 
+    // IDs of the features currently on the layer. They are removed by id before
+    // redrawing, because removeAllFeaturesFromLayer leaves them in the SDK's
+    // internal featureMap, which then grows without bound.
+    const csFeatureIds = new Set<string | number>();
+    function addCSFeature(feature: SdkFeature) {
+        try {
+            sdk.Map.addFeatureToLayer({ feature, layerName: CSLayer.name });
+            if (feature.id !== undefined) csFeatureIds.add(feature.id);
+        } catch (err) {
+            log("err addFeatureToLayer: ", err);
+        }
+    }
+
     function SCColor() {
         //log('SCColor');
+        if (csFeatureIds.size > 0) {
+            try {
+                sdk.Map.removeFeaturesFromLayer({ featureIds: [...csFeatureIds], layerName: CSLayer.name });
+            } catch (err) {
+                log("err removeFeaturesFromLayer: ", err);
+            }
+            csFeatureIds.clear();
+        }
         try {
             sdk.Map.removeAllFeaturesFromLayer({ layerName: CSLayer.name });
         } catch (err) {
@@ -2744,9 +2820,9 @@ const dashStyles = [
             if (zoom < WMECSpeeds.typeOfRoad[roadType].zoom || !WMECSpeeds.typeOfRoad[roadType].checked) {
                 continue;
             }
-            WMECSpeeds.visibility = sdk.Map.isLayerVisible({ layerName: CSLayer.name });
+            const layerVisible = sdk.Map.isLayerVisible({ layerName: CSLayer.name });
 
-            if (fwdspeed && WMECSpeeds.visibility) {
+            if (fwdspeed && layerVisible) {
                 //Color for forward speed
                 let newWidth: number | undefined,
                     newColor: string | undefined,
@@ -2780,6 +2856,7 @@ const dashStyles = [
                 if (newColor !== undefined) {
                     const points = shiftGeometry(shiftValue, seg.geometry.coordinates, CSCountry.isLeftHandTraffic);
 
+                    // Stable id per segment and direction, so redraws reuse the same ids
                     const newline = turf.lineString(
                         points,
                         {
@@ -2791,13 +2868,13 @@ const dashStyles = [
                                 strokeDashstyle: newDashes,
                             },
                         },
-                        { id: `ColorSpeeds_${points.toString()}` }
+                        { id: `ColorSpeeds_${seg.id}_fwd` }
                     );
-                    sdk.Map.addFeatureToLayer({ feature: newline, layerName: CSLayer.name });
+                    addCSFeature(newline);
                     //log("segment id: " + attributes.id + ' newColor: '+ newColor + ' segment.CSpeedsFwd.fwdColor: ' + segment.CSpeedsFwd.fwdColor + ' lineFeature: ',lineFeature);
                 }
             }
-            if (revspeed && WMECSpeeds.visibility) {
+            if (revspeed && layerVisible) {
                 //Color for reverse speed
                 let newWidth: number | undefined,
                     newColor: string | undefined,
@@ -2831,6 +2908,7 @@ const dashStyles = [
                 if (newColor !== undefined) {
                     const points = shiftGeometry(shiftValue, seg.geometry.coordinates, !CSCountry.isLeftHandTraffic);
 
+                    // Stable id per segment and direction, so redraws reuse the same ids
                     const newline = turf.lineString(
                         points,
                         {
@@ -2842,9 +2920,9 @@ const dashStyles = [
                                 strokeDashstyle: newDashes,
                             },
                         },
-                        { id: `ColorSpeeds_${points.toString()}` }
+                        { id: `ColorSpeeds_${seg.id}_rev` }
                     );
-                    sdk.Map.addFeatureToLayer({ feature: newline, layerName: CSLayer.name });
+                    addCSFeature(newline);
                 }
             }
         }
